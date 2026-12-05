@@ -2207,9 +2207,31 @@ def _restore(args: argparse.Namespace) -> int:
             f"unsupported snapshot view_type for restore: {snapshot.manifest.view_type!r}"
         )
 
+    # A verified in-place restore of the tracked snapshot leaves OA and snapshot
+    # in sync, so refresh the dirty index instead of reporting the view dirty.
+    index_refreshed = False
+    if (
+        getattr(receipt, "readback_verified", False)
+        and target == snapshot.manifest.cellview
+        and Path(snapshot_dir).resolve()
+        == snapshot_dir_for(settings["snapshots_dir"], target).resolve()
+    ):
+        try:
+            _record_index_after_capture(
+                root,
+                config=config,
+                oa_libs=settings["oa_libs"],
+                snapshot=snapshot,
+                destination=Path(snapshot_dir),
+            )
+            index_refreshed = True
+        except (OSError, OaGitError):
+            index_refreshed = False
+
     result = receipt.to_dict()
     result["ok"] = True
     result["view_type"] = snapshot.manifest.view_type
+    result["index_refreshed"] = index_refreshed
     if snapshot.manifest.view_type == "layout" and "transport" not in result:
         result["transport"] = getattr(receipt, "transport", "one_shot")
     if args.json:
@@ -2306,6 +2328,11 @@ def _verify_git_revision(root: Path, revision: str) -> str:
         raise BridgeExecutionError(f"unable to run git rev-parse: {exc}") from exc
     if result.returncode != 0:
         detail = result.stderr.strip()
+        if "/" in revision or revision.startswith((".", "~")):
+            raise SchemaValidationError(
+                f"diff target {revision!r} not found: it is not an existing snapshot "
+                "directory, not a captured LIB/CELL/VIEW, and not a Git revision"
+            )
         raise BridgeExecutionError(
             f"unable to resolve Git revision {revision!r}: {detail or 'git rev-parse failed'}"
         )
@@ -3170,14 +3197,42 @@ def _daemon(args: argparse.Namespace) -> int:
         return 0
     if action == "stop":
         info = client.stop()
-        payload = {"ok": True, **info}
+        others = client.stop_other_daemons()
+        stopped = bool(info.get("stopped")) and all(o.get("stopped") for o in others)
+        payload = {"ok": stopped, **info, "other_daemons": others}
         if args.json:
             _print_json(payload)
+            return 0 if stopped else 2
+        for other in others:
+            if other.get("stopped"):
+                print(
+                    f"Stopped leftover daemon {other['daemon_id']} "
+                    f"(was_running={other['was_running']}, escalation={other.get('escalation')})"
+                )
+            else:
+                print(
+                    f"Leftover daemon {other['daemon_id']} did NOT stop: {other.get('error')}",
+                    file=sys.stderr,
+                )
+        if info.get("stopped"):
+            line = f"Stopped daemon {info['daemon_id']} (was_running={info['was_running']})"
+            if info.get("escalation"):
+                line += (
+                    f"; Virtuoso pid {info.get('pid')} did not exit by itself, "
+                    f"terminated with {info['escalation']}"
+                )
+            print(line)
         else:
             print(
-                f"Stopped daemon {info['daemon_id']} (was_running={info['was_running']})"
+                f"Daemon {info['daemon_id']} did NOT stop: {info.get('error')}",
+                file=sys.stderr,
             )
-        return 0
+            print(
+                f"Hint: inspect it with `ps -o pid,args -p {info.get('pid')}` and "
+                "terminate it manually if it is the oagit daemon.",
+                file=sys.stderr,
+            )
+        return 0 if stopped else 2
     raise SchemaValidationError(f"unsupported daemon action {action!r}")
 
 

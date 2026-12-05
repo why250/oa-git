@@ -9,6 +9,7 @@ run 100% offline.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import copy
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -38,6 +40,10 @@ SCP_BIN = "/usr/bin/scp"
 
 DEFAULT_DAEMON_IDLE_TIMEOUT_S = 3600
 DEFAULT_HEARTBEAT_STALE_S = 120
+# After a "stop" request, how long Virtuoso may take to exit on its own before
+# oagit escalates to SIGTERM, then SIGKILL (Virtuoso can hang in exit()).
+DEFAULT_STOP_EXIT_GRACE_S = 30.0
+DEFAULT_STOP_SIGNAL_GRACE_S = 5.0
 
 _REMOTE_STATE_END_MARKER = "__OAGIT_STATE_END__"
 _REMOTE_HEARTBEAT_END_MARKER = "__OAGIT_HEARTBEAT_END__"
@@ -186,13 +192,34 @@ def _default_pid_alive(pid: int) -> bool:
         return False
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except OSError:
         return False
+    # A zombie still answers kill(pid, 0) but has already exited.
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    _, sep, rest = stat_text.rpartition(")")
+    if sep and rest.split()[:1] == ["Z"]:
+        return False
+    return True
+
+
+def _default_pid_cmdline(pid: int) -> str | None:
+    """Return a local process command line (Linux /proc), or None if unknown."""
+
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    text = raw.replace(b"\0", b" ").decode("utf-8", errors="replace").strip()
+    return text or None
 
 
 def _validate_request_id(request_id: str) -> str:
@@ -482,6 +509,10 @@ class VirtuosoDaemonClient:
         sleep_fn: Callable[[float], None] | None = None,
         clock_fn: Callable[[], float] | None = None,
         pid_alive_fn: Callable[[int], bool] | None = None,
+        kill_fn: Callable[[int, int], None] | None = None,
+        pid_cmdline_fn: Callable[[int], str | None] | None = None,
+        stop_exit_grace_s: float = DEFAULT_STOP_EXIT_GRACE_S,
+        stop_signal_grace_s: float = DEFAULT_STOP_SIGNAL_GRACE_S,
         keep_artifacts: bool = False,
     ) -> None:
         if type(idle_timeout_s) is not int or idle_timeout_s < 0:
@@ -520,6 +551,12 @@ class VirtuosoDaemonClient:
         self._clock_is_custom = clock_fn is not None
         self.clock_fn: Callable[[], float] = clock_fn or time.monotonic
         self.pid_alive_fn: Callable[[int], bool] = pid_alive_fn or _default_pid_alive
+        self.kill_fn: Callable[[int, int], None] = kill_fn or os.kill
+        self.pid_cmdline_fn: Callable[[int], str | None] = (
+            pid_cmdline_fn or _default_pid_cmdline
+        )
+        self.stop_exit_grace_s = float(stop_exit_grace_s)
+        self.stop_signal_grace_s = float(stop_signal_grace_s)
         self.keep_artifacts = keep_artifacts
 
         self.skill_bundle_sha256 = compute_skill_bundle_sha256(self.skill_dir)
@@ -1179,6 +1216,11 @@ class VirtuosoDaemonClient:
                 if self.last_daemon_error is None:
                     self.last_daemon_error = str(exc)
 
+        daemon_pid: int | None = st.get("pid") if type(st.get("pid")) is int else None
+        if daemon_pid is None and local_state is not None:
+            raw_pid = local_state.get("pid")
+            daemon_pid = raw_pid if type(raw_pid) is int else None
+
         stop_response: Mapping[str, Any] | None = None
         if st["running"]:
             req_id = f"stop-{uuid.uuid4().hex[:12]}"
@@ -1205,9 +1247,19 @@ class VirtuosoDaemonClient:
             except DaemonError:
                 stop_response = None
 
+        # A "stop" response only means the SKILL loop left; Virtuoso itself can
+        # still hang inside exit() and keep its license, Xvfb and cdsMsgServer.
+        # Wait for the recorded pid to disappear and escalate if it does not.
+        exit_info = self._ensure_daemon_exit(daemon_pid)
+
         self._proc = None
         try:
-            self._write_local_state("stopped", pid=None)
+            if exit_info["exited"]:
+                self._write_local_state("stopped", pid=None)
+            else:
+                self._write_local_state(
+                    "dead", pid=daemon_pid, error=exit_info["error"]
+                )
         except OSError:
             pass
 
@@ -1217,11 +1269,121 @@ class VirtuosoDaemonClient:
 
         return {
             "daemon_id": self.daemon_id,
-            "stopped": True,
+            "stopped": bool(exit_info["exited"]),
             "was_running": bool(st["running"]),
+            "pid": daemon_pid,
+            "escalation": exit_info["escalation"],
+            "error": exit_info["error"],
             "stop_response": dict(stop_response) if stop_response is not None else None,
             "ssh_master_stopped": ssh_stopped if self.ssh_host else None,
         }
+
+    def stop_other_daemons(self) -> list[dict[str, Any]]:
+        """Stop this project's daemons left over under a previous daemon_id.
+
+        The daemon_id hashes cds.lib, host, command and the SKILL bundle, so an
+        oagit upgrade or config change orphans the old daemon until its idle
+        timeout, still holding a Virtuoso license.
+        """
+
+        base = self.project_root / ".oagit" / "daemon"
+        results: list[dict[str, Any]] = []
+        if not base.is_dir():
+            return results
+        for entry in sorted(base.iterdir()):
+            if (
+                not entry.is_dir()
+                or entry.name == self.daemon_id
+                or not re.fullmatch(r"[0-9a-f]{16}", entry.name)
+            ):
+                continue
+            try:
+                state = json.loads((entry / "daemon.json").read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(state, dict) or state.get("ssh_host", None) != self.ssh_host:
+                continue
+            if state.get("state") == "stopped" and state.get("pid") is None:
+                continue
+            sibling = copy.copy(self)
+            sibling.daemon_id = entry.name
+            sibling._proc = None
+            sibling._seen_request_ids = set()
+            sibling.last_daemon_error = None
+            results.append(sibling.stop())
+        return results
+
+    def _daemon_pid_alive(self, pid: int) -> bool:
+        if self.ssh_host:
+            try:
+                return self._remote_pid_alive(pid)
+            except (DaemonError, OSError, subprocess.SubprocessError):
+                return False
+        if self._proc is not None and getattr(self._proc, "pid", None) == pid:
+            if self._proc.poll() is not None:
+                return False
+        return self.pid_alive_fn(pid)
+
+    def _daemon_pid_is_ours(self, pid: int) -> bool:
+        """True only when ``pid`` still runs this daemon's driver (guards pid reuse)."""
+
+        marker = self.remote_daemon_dir if self.ssh_host else str(self.local_daemon_dir)
+        if self.ssh_host:
+            try:
+                probe = self._ssh_run(f"ps -o args= -p {int(pid)}", timeout_s=15)
+            except (DaemonError, OSError, subprocess.SubprocessError):
+                return False
+            if getattr(probe, "returncode", 1) != 0:
+                return False
+            cmdline = probe.stdout or ""
+        else:
+            cmdline = self.pid_cmdline_fn(pid) or ""
+        return bool(marker) and marker in cmdline
+
+    def _signal_daemon_pid(self, pid: int, sig: signal.Signals) -> None:
+        if self.ssh_host:
+            try:
+                self._ssh_run(f"kill -{sig.name[3:]} {int(pid)} 2>/dev/null", timeout_s=15)
+            except (DaemonError, OSError, subprocess.SubprocessError):
+                pass
+            return
+        try:
+            self.kill_fn(pid, int(sig))
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    def _wait_daemon_pid_exit(self, pid: int, timeout_s: float) -> bool:
+        deadline = self.clock_fn() + max(timeout_s, 0.0)
+        poll_sec = max(self.poll_ms / 1000.0, 0.05) if not self.ssh_host else 1.0
+        while True:
+            if not self._daemon_pid_alive(pid):
+                return True
+            if self.clock_fn() >= deadline:
+                return False
+            self.sleep_fn(poll_sec)
+
+    def _ensure_daemon_exit(self, pid: int | None) -> dict[str, Any]:
+        info: dict[str, Any] = {"exited": True, "escalation": None, "error": None}
+        if type(pid) is not int or pid <= 0:
+            return info
+        if self._wait_daemon_pid_exit(pid, self.stop_exit_grace_s):
+            return info
+        if not self._daemon_pid_is_ours(pid):
+            info["exited"] = False
+            info["escalation"] = "skipped"
+            info["error"] = (
+                f"daemon pid {pid} is still alive after {self.stop_exit_grace_s:g}s but its "
+                "command line no longer matches this daemon; not sending signals"
+            )
+            return info
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            info["escalation"] = sig.name
+            self._signal_daemon_pid(pid, sig)
+            if self._wait_daemon_pid_exit(pid, self.stop_signal_grace_s):
+                return info
+        info["exited"] = False
+        info["error"] = f"daemon pid {pid} survived SIGTERM and SIGKILL"
+        return info
 
     def _validate_spool_response(
         self,

@@ -1145,8 +1145,15 @@ def format_diff_text(diff: SchematicDiff, *, electrical_only: bool = False) -> s
         lines.append("  none")
 
     if electrical.derived_param_changes:
-        lines.append("Derived observation changes")
-        _append_change_lines(lines, "Derived parameters", electrical.derived_param_changes)
+        if electrical_only:
+            # Derived values are PDK-callback readback, not electrical truth.
+            lines.append(
+                f"({len(electrical.derived_param_changes)} derived observation change(s) "
+                "hidden; omit --electrical-only to show)"
+            )
+        else:
+            lines.append("Derived observation changes")
+            _append_change_lines(lines, "Derived parameters", electrical.derived_param_changes)
 
     if not electrical_only:
         lines.append("Placement changes")

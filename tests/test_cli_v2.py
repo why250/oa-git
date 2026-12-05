@@ -1255,6 +1255,9 @@ def test_daemon_cli_lifecycle_and_backend_crash_fallback_transport(
             fake_state["pid"] = None
             return {"daemon_id": self.daemon_id, "stopped": True, "was_running": was}
 
+        def stop_other_daemons(self) -> list[dict[str, Any]]:
+            return []
+
     monkeypatch.setattr(cli_mod, "_daemon_client", lambda *a, **k: _FakeDaemonClient())
 
     code, started, _ = invoke_json(["daemon", "start", "--idle-timeout-s", "30"], capsys)

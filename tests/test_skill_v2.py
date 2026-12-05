@@ -546,3 +546,24 @@ def test_symbol_skill_illist_property_export_and_restore() -> None:
     assert 'list("string" "int" "float" "boolean" "ILList")' in res_props
     assert "oagitSymResScalarListP(pVal)" in res_props
     assert "dbCreateProp(cv pName pType converted)" in res_props
+
+
+def test_cdf_globals_are_let_bound_and_missing_masters_skip_cdf() -> None:
+    """cdfgData must not leak across instances: a leaked binding made
+    cdfGetInstCDF return another cell's CDF for unbound masters."""
+
+    import re as _re
+
+    skill = Path(__file__).resolve().parents[1] / "src" / "oa_git" / "skill"
+    export = (skill / "export_schematic.il").read_text(encoding="utf-8")
+    restore = (skill / "restore_schematic.il").read_text(encoding="utf-8")
+
+    def let_head_before(text: str, marker: str) -> str:
+        idx = text.index(marker)
+        start = text.rindex("let((", 0, idx)
+        return text[start : text.index(")", start)]
+
+    for text in (export, restore):
+        head = let_head_before(text, "cdfgData = instCdf")
+        assert _re.search(r"\bcdfgData\b", head) and _re.search(r"\bcdfgForm\b", head)
+    assert "unless(baseCell instCdf = nil)" in export

@@ -1422,3 +1422,217 @@ def test_remote_daemon_mux_drop_orphan_reuse_stop_and_heartbeat_staleness(
         pid_alive_fn=lambda _pid: True,
     )
     assert synth_client.status()["running"] is True
+
+
+def _hung_local_client(
+    tmp_path: Path,
+    *,
+    pid: int,
+    alive: list[bool],
+    signals: list[int],
+    cmdline: str | None,
+    dies_on: int | None,
+) -> VirtuosoDaemonClient:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    cds = tmp_path / "cds.lib"
+    cds.write_text("", encoding="utf-8")
+    now = [1000.0]
+
+    def fake_kill(target: int, sig: int) -> None:
+        assert target == pid
+        signals.append(sig)
+        if dies_on is not None and sig == dies_on:
+            alive[0] = False
+
+    client = VirtuosoDaemonClient(
+        project_root=tmp_path,
+        cds_lib=cds,
+        sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+        clock_fn=lambda: now[0],
+        pid_alive_fn=lambda p: p == pid and alive[0],
+        kill_fn=fake_kill,
+        pid_cmdline_fn=lambda p: cmdline if p == pid else None,
+    )
+    # Daemon process is alive but its SKILL loop no longer answers (no heartbeat).
+    client._write_local_state("ready", pid=pid)
+    return client
+
+
+def test_daemon_stop_escalates_to_sigkill_when_virtuoso_hangs_in_exit(tmp_path: Path) -> None:
+    import signal as _signal
+
+    alive, signals = [True], []
+    client = _hung_local_client(
+        tmp_path,
+        pid=10639,
+        alive=alive,
+        signals=signals,
+        cmdline=None,
+        dies_on=int(_signal.SIGKILL),
+    )
+    client.pid_cmdline_fn = lambda _p: (
+        "/opt/eda/virtuoso -nographE -nocdsinit -log "
+        f"{client.local_daemon_dir}/virtuoso.log -restore {client.local_daemon_dir}/daemon_driver.il"
+    )
+
+    res = client.stop()
+
+    assert signals == [int(_signal.SIGTERM), int(_signal.SIGKILL)]
+    assert res["stopped"] is True
+    assert res["pid"] == 10639
+    assert res["escalation"] == "SIGKILL"
+    assert res["error"] is None
+    assert client._read_local_state()["state"] == "stopped"  # type: ignore[index]
+
+
+def test_daemon_stop_sigterm_suffices_and_clean_exit_sends_no_signal(tmp_path: Path) -> None:
+    import signal as _signal
+
+    alive, signals = [True], []
+    client = _hung_local_client(
+        tmp_path / "term",
+        pid=4242,
+        alive=alive,
+        signals=signals,
+        cmdline=None,
+        dies_on=int(_signal.SIGTERM),
+    )
+    client.pid_cmdline_fn = lambda _p: f"virtuoso -restore {client.local_daemon_dir}/daemon_driver.il"
+    res = client.stop()
+    assert signals == [int(_signal.SIGTERM)]
+    assert res["stopped"] is True and res["escalation"] == "SIGTERM"
+
+    # Process already gone: no signal at all.
+    alive2, signals2 = [False], []
+    client2 = _hung_local_client(
+        tmp_path / "clean",
+        pid=4343,
+        alive=alive2,
+        signals=signals2,
+        cmdline="anything",
+        dies_on=None,
+    )
+    res2 = client2.stop()
+    assert signals2 == []
+    assert res2["stopped"] is True and res2["escalation"] is None
+
+
+def test_daemon_stop_never_signals_a_reused_pid(tmp_path: Path) -> None:
+    alive, signals = [True], []
+    client = _hung_local_client(
+        tmp_path,
+        pid=5150,
+        alive=alive,
+        signals=signals,
+        cmdline="/usr/bin/some-unrelated-process --flag",
+        dies_on=None,
+    )
+    res = client.stop()
+    assert signals == []
+    assert res["stopped"] is False
+    assert res["escalation"] == "skipped"
+    assert "not sending signals" in res["error"]
+    state = client._read_local_state()
+    assert state is not None and state["state"] == "dead" and state["pid"] == 5150
+
+
+def test_daemon_stop_reports_failure_when_sigkill_does_not_help(tmp_path: Path) -> None:
+    alive, signals = [True], []
+    client = _hung_local_client(
+        tmp_path, pid=6262, alive=alive, signals=signals, cmdline=None, dies_on=None
+    )
+    client.pid_cmdline_fn = lambda _p: f"virtuoso {client.local_daemon_dir}/daemon_driver.il"
+    res = client.stop()
+    assert len(signals) == 2
+    assert res["stopped"] is False
+    assert "survived SIGTERM and SIGKILL" in res["error"]
+
+
+def test_remote_daemon_stop_escalates_over_ssh(tmp_path: Path) -> None:
+    alive = [True]
+    shells: list[str] = []
+    now = [0.0]
+
+    def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[0] == SSH_BIN and "-O" in argv:
+            return subprocess.CompletedProcess(argv, 255 if "check" in argv else 0, "", "")
+        if argv[0] == SSH_BIN and "-MNf" in argv:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        shell = argv[-1]
+        shells.append(shell)
+        if shell.startswith("kill -0 777"):
+            return subprocess.CompletedProcess(argv, 0 if alive[0] else 1, "", "")
+        if shell.startswith("ps -o args= -p 777"):
+            return subprocess.CompletedProcess(
+                argv, 0, f"virtuoso -restore {client.remote_daemon_dir}/daemon_driver.il\n", ""
+            )
+        if shell.startswith("kill -KILL 777"):
+            alive[0] = False
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    client = VirtuosoDaemonClient(
+        project_root=tmp_path,
+        cds_lib="/remote/cds.lib",
+        ssh_host="eda-server",
+        runner=fake_runner,
+        sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+        clock_fn=lambda: now[0],
+    )
+    client._write_local_state("stopping", pid=777)
+
+    res = client.stop()
+
+    assert res["stopped"] is True
+    assert res["escalation"] == "SIGKILL"
+    assert any(s.startswith("kill -TERM 777") for s in shells)
+    assert any(s.startswith("kill -KILL 777") for s in shells)
+
+
+def test_stop_other_daemons_reaps_daemon_left_under_previous_id(tmp_path: Path) -> None:
+    import signal as _signal
+
+    cds = tmp_path / "cds.lib"
+    cds.write_text("", encoding="utf-8")
+    alive = {31001: True, 31002: True}
+    signals: list[tuple[int, int]] = []
+    now = [0.0]
+
+    def fake_kill(pid: int, sig: int) -> None:
+        signals.append((pid, sig))
+        if sig == int(_signal.SIGKILL):
+            alive[pid] = False
+
+    client = VirtuosoDaemonClient(
+        project_root=tmp_path,
+        cds_lib=cds,
+        sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+        clock_fn=lambda: now[0],
+        pid_alive_fn=lambda p: alive.get(p, False),
+        kill_fn=fake_kill,
+        pid_cmdline_fn=lambda p: f"virtuoso -restore {tmp_path}/.oagit/daemon/{old_ids[p]}/daemon_driver.il",
+    )
+    base = tmp_path / ".oagit" / "daemon"
+    old_ids = {31001: "a" * 16, 31002: "b" * 16}
+    for pid, did in old_ids.items():
+        (base / did).mkdir(parents=True)
+        (base / did / "daemon.json").write_text(
+            json.dumps({"daemon_id": did, "state": "ready", "pid": pid, "ssh_host": None}),
+            encoding="utf-8",
+        )
+    # Remote-host daemon and already-stopped daemon are left alone.
+    (base / ("c" * 16)).mkdir()
+    (base / ("c" * 16) / "daemon.json").write_text(
+        json.dumps({"state": "ready", "pid": 31003, "ssh_host": "other"}), encoding="utf-8"
+    )
+    (base / ("d" * 16)).mkdir()
+    (base / ("d" * 16) / "daemon.json").write_text(
+        json.dumps({"state": "stopped", "pid": None, "ssh_host": None}), encoding="utf-8"
+    )
+
+    results = client.stop_other_daemons()
+
+    assert sorted(r["daemon_id"] for r in results) == ["a" * 16, "b" * 16]
+    assert all(r["stopped"] for r in results)
+    assert alive == {31001: False, 31002: False}
+    assert {pid for pid, _ in signals} == {31001, 31002}
+    assert client.daemon_id not in {"a" * 16, "b" * 16}

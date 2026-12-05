@@ -841,3 +841,57 @@ def test_one_arg_diff_accepts_cellview_shorthand(
     assert code == 0
     assert data["ok"] is True
     assert any(c["param"] == "w" and c["new"] == "4u" for c in data["electrical"]["param_changes"])
+
+
+def test_diff_missing_snapshot_path_reports_path_not_git_revision(tmp_path: Path) -> None:
+    import subprocess as _sp
+
+    from oa_git.model import SchemaValidationError
+
+    _sp.run(["git", "init", "-q", str(tmp_path)], check=True)
+    with pytest.raises(SchemaValidationError, match="not an existing snapshot directory"):
+        cli_mod._verify_git_revision(tmp_path, "../scratch/rt/lib/cell/schematic")
+    with pytest.raises(Exception, match="unable to resolve Git revision"):
+        cli_mod._verify_git_revision(tmp_path, "no-such-branch")
+
+
+def test_verified_in_place_restore_refreshes_dirty_index(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = tmp_path / "proj"
+    oa_work = project / "oa" / "work"
+    fixture_dir = tmp_path / "fixtures"
+    cv = CellViewRef("work", "amp", "schematic")
+    oa_file = oa_work / "amp" / "schematic" / "sch.oa"
+    oa_file.parent.mkdir(parents=True)
+    oa_file.write_bytes(b"OA_V1")
+    write_snapshot(_make_sch(cv, w="2u"), fixture_dir / "work" / "amp" / "schematic")
+    base = ["-C", str(project), "--fixture", str(fixture_dir)]
+
+    code, _, _ = _invoke_json(
+        ["--json", "init", "-C", str(project), "--oa-lib", f"work={oa_work}",
+         "--allow-library", "sandbox", "--allow-library", "work", "--backend", "fixture"],
+        capsys,
+    )
+    assert code == 0
+    assert main(["capture", cv.key, *base]) == 0
+    capsys.readouterr()
+
+    # Someone edits OA after capture -> dirty.
+    oa_file.write_bytes(b"OA_EDITED")
+    code, st, _ = _invoke_json(["--json", "status", "-C", str(project)], capsys)
+    assert {i["key"]: i["state"] for i in st["index_states"]}[cv.key] == "dirty"
+
+    # Restoring into another cell must not touch the index of the source cell.
+    code, other, _ = _invoke_json(
+        ["--json", "restore", cv.key, *base, "--target", "sandbox/amp/schematic"], capsys
+    )
+    assert code == 0 and other["index_refreshed"] is False
+
+    # Verified in-place rollback brings OA back to the snapshot -> clean again.
+    code, res, _ = _invoke_json(["--json", "restore", cv.key, *base, "--overwrite"], capsys)
+    assert code == 0, res
+    assert res["readback_verified"] is True
+    assert res["index_refreshed"] is True
+    code, st2, _ = _invoke_json(["--json", "status", "-C", str(project)], capsys)
+    assert {i["key"]: i["state"] for i in st2["index_states"]}[cv.key] == "clean"
