@@ -443,6 +443,10 @@ def test_diff_separates_derived_observations_from_electrical_truth() -> None:
     assert diff.derived_observation_changes[0].param == "wf"
     assert diff.electrical.derived_observation_changes == diff.electrical.derived_param_changes
     assert "Derived observation changes" in format_diff_text(diff)
+    elec_text = format_diff_text(diff, electrical_only=True)
+    assert "Derived observation changes" not in elec_text
+    assert "wf" not in elec_text
+    assert "1 derived observation change(s) hidden" in elec_text
 
 
 def test_merge_concurrent_w_and_fingers_produces_zero_conflicts_and_stale_derived() -> None:

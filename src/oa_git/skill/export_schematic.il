@@ -274,9 +274,11 @@ procedure(oagitExportEditableEvalP(editableExpr inst)
 )
 
 procedure(oagitExportCdfData(inst)
+  /* cdfgData/cdfgForm are let-bound (dynamic scope) so PDK callbacks still see
+     them, but they never leak into the next instance or cellview. */
   let((instCdf baseCdf baseCell params paramTypes paramOrder derived props
        cdfParam baseParam pName paramType editable editableOk stored current
-       defaultValue writable differs encodedVal formInit)
+       defaultValue writable differs encodedVal formInit cdfgData cdfgForm)
     params = nil
     paramTypes = nil
     paramOrder = nil
@@ -286,6 +288,9 @@ procedure(oagitExportCdfData(inst)
     baseCdf = nil
     baseCell = ddGetObj(inst~>libName inst~>cellName)
     when(baseCell baseCdf = cdfGetBaseCellCDF(baseCell))
+    /* Without a master cell the instance has no CDF of its own; whatever
+       cdfGetInstCDF returns then depends on session state, not on this OA. */
+    unless(baseCell instCdf = nil)
     when(instCdf
       cdfgData = instCdf
       cdfgForm = nil

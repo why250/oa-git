@@ -488,7 +488,7 @@ procedure(oagitRestoreApplyCdf(inst record mLib mCell @optional (req nil))
        instPasses prevEditableSnap beforeSnap afterSnap baselineSnap
        primaryDrifted driftInfo allPrimariesMatch readbackMismatch
        passCallbacks lastExecutedCallbacks spec checkSpec cName cExp cParam
-       derivedPairs)
+       derivedPairs cdfgData cdfgForm)
     instCdf = cdfGetInstCDF(inst)
     baseCdf = nil
     baseCell = ddGetObj(mLib mCell)
